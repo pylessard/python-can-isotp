@@ -667,7 +667,6 @@ class TransportLayerLogic:
         self._empty_rx_buffer()
 
         self.timer_tx_stmin = Timer(timeout=0)
-        # load_params() updates these timeouts in place, so that a wait in progress keeps its timer
         self.timer_rx_fc = Timer(timeout=0)
         self.timer_rx_cf = Timer(timeout=0)
 
@@ -684,7 +683,6 @@ class TransportLayerLogic:
 
     def load_params(self) -> None:
         self.params.validate()
-        # A wait in progress keeps its start time and uses the new timeout
         self.timer_rx_fc.set_timeout(float(self.params.rx_flowcontrol_timeout) / 1000)
         self.timer_rx_cf.set_timeout(float(self.params.rx_consecutive_frame_timeout) / 1000)
 
