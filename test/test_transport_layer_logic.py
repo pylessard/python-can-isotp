@@ -1,8 +1,22 @@
 import isotp
 import time
+from unittest import mock
 from . import unittest_logging
 from .TransportLayerBaseTest import TransportLayerBaseTest
 Message = isotp.CanMessage
+
+
+class FakePerfCounter:
+    """Stands in for the time module used by isotp.tools.Timer, so a test controls the clock."""
+
+    def __init__(self):
+        self.now_ns = 1_000_000_000
+
+    def perf_counter_ns(self):
+        return self.now_ns
+
+    def advance(self, seconds):
+        self.now_ns += int(seconds * 1e9)
 
 
 # Check the behavior of the transport layer. Sequenece of CAN frames, timings, etc.
@@ -267,6 +281,29 @@ class TestTransportLayerLogicNonBlockingRxfn(TransportLayerBaseTest):
         self.stack.process()
         self.assertIsNone(self.rx_isotp_frame())    # No message received indeed
         self.assert_error_triggered(isotp.ConsecutiveFrameTimeoutError)
+
+    def test_receive_timeout_consecutive_frame_after_load_params(self):
+        # Reloading parameters during a wait keeps the wait's start time and applies the new timeout
+        self.stack.params.set('rx_consecutive_frame_timeout', 200)
+        self.stack.load_params()
+        clock = FakePerfCounter()
+        with mock.patch.object(isotp.tools, 'time', clock):
+            payload_size = 10
+            payload = self.make_payload(payload_size)
+            self.simulate_rx(data=[0x10, payload_size] + payload[0:6])
+            self.stack.process()
+            clock.advance(0.150)
+            self.stack.params.set('rx_consecutive_frame_timeout', 300)
+            self.stack.load_params()
+            clock.advance(0.140)    # 290 ms after the first frame
+            self.stack.process()
+            self.assertTrue(self.stack.is_rx_active())
+            self.assert_no_error_triggered()
+            clock.advance(0.020)    # 310 ms after the first frame
+            self.stack.process()
+        self.assertIsNone(self.rx_isotp_frame())
+        self.assert_error_triggered(isotp.ConsecutiveFrameTimeoutError)
+        self.assertFalse(self.stack.is_rx_active())
 
     def test_receive_timeout_consecutive_frame_after_2nd_flow_control(self):
         self.stack.params.set('rx_consecutive_frame_timeout', 200)
@@ -729,6 +766,30 @@ class TestTransportLayerLogicNonBlockingRxfn(TransportLayerBaseTest):
         msg = self.get_tx_can_msg()
         self.assertIsNone(msg)
         self.assert_error_triggered(isotp.FlowControlTimeoutError)
+
+    def test_send_multiframe_flow_control_timeout_after_load_params(self):
+        # Reloading parameters during a wait keeps the wait's start time and applies the new timeout
+        self.stack.params.set('rx_flowcontrol_timeout', 200)
+        self.stack.load_params()
+        clock = FakePerfCounter()
+        with mock.patch.object(isotp.tools, 'time', clock):
+            payload = self.make_payload(10)
+            self.tx_isotp_frame(payload)
+            self.stack.process()
+            msg = self.get_tx_can_msg()
+            self.assertEqual(msg.data, bytearray([0x10, 0x0A] + payload[:6]))
+            clock.advance(0.150)
+            self.stack.params.set('rx_flowcontrol_timeout', 300)
+            self.stack.load_params()
+            clock.advance(0.140)    # 290 ms after the first frame
+            self.stack.process()
+            self.assertTrue(self.stack.transmitting())
+            self.assert_no_error_triggered()
+            clock.advance(0.020)    # 310 ms after the first frame
+            self.stack.process()
+        self.assertIsNone(self.get_tx_can_msg())
+        self.assert_error_triggered(isotp.FlowControlTimeoutError)
+        self.assertFalse(self.stack.transmitting())
 
     def test_send_multiframe_flow_control_timeout_recover(self):
         self.stack.params.set('rx_flowcontrol_timeout', 200)

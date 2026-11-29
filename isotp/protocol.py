@@ -667,6 +667,8 @@ class TransportLayerLogic:
         self._empty_rx_buffer()
 
         self.timer_tx_stmin = Timer(timeout=0)
+        self.timer_rx_fc = Timer(timeout=0)
+        self.timer_rx_cf = Timer(timeout=0)
 
         self.error_handler = error_handler
         self.actual_rxdl = None                 # Length of the CAN messages during a reception. Set by the first frame. All consecutive frames must be identical
@@ -681,8 +683,8 @@ class TransportLayerLogic:
 
     def load_params(self) -> None:
         self.params.validate()
-        self.timer_rx_fc = Timer(timeout=float(self.params.rx_flowcontrol_timeout) / 1000)
-        self.timer_rx_cf = Timer(timeout=float(self.params.rx_consecutive_frame_timeout) / 1000)
+        self.timer_rx_fc.set_timeout(float(self.params.rx_flowcontrol_timeout) / 1000)
+        self.timer_rx_cf.set_timeout(float(self.params.rx_consecutive_frame_timeout) / 1000)
 
         self.rate_limiter = RateLimiter(mean_bitrate=self.params.rate_limit_max_bitrate, window_size_sec=self.params.rate_limit_window_size)
         if self.params.rate_limit_enable:
