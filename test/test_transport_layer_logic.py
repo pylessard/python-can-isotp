@@ -1196,6 +1196,28 @@ class TestTransportLayerLogicNonBlockingRxfn(TransportLayerBaseTest):
         self.assertEqual(msg.data, bytearray([0x00, len(payload)] + payload + [0xCC] * (64 - len(payload) - 2)))
         self.assertEqual(msg.dlc, 15)
 
+    def test_transmit_single_frame_small_payload_min_length_over_8(self):
+        # The escape sequence depends on the size of the CAN message, including the padding
+        self.stack.params.set('tx_data_length', 64)
+        for min_length, dlc in ((12, 9), (16, 10), (64, 15)):
+            self.stack.params.set('tx_data_min_length', min_length)
+            for size in (1, 7):
+                with self.subTest(min_length=min_length, size=size):
+                    payload = self.make_payload(size)
+                    self.tx_isotp_frame(payload)
+                    self.stack.process()
+                    msg = self.get_tx_can_msg()
+                    self.assertEqual(msg.data, bytearray([0x00, size] + payload + [0xCC] * (min_length - size - 2)))
+                    self.assertEqual(msg.dlc, dlc)
+
+        # Not over 8 bytes: the size stays on the first byte
+        self.stack.params.set('tx_data_min_length', 8)
+        payload = self.make_payload(3)
+        self.tx_isotp_frame(payload)
+        self.stack.process()
+        msg = self.get_tx_can_msg()
+        self.assertEqual(msg.data, bytearray([0x03] + payload + [0xCC] * 4))
+
     def test_transmit_single_frame_txdl_64_bytes_min_length_32(self):
         self.stack.params.set('tx_data_length', 64)
         self.stack.params.set('tx_data_min_length', 32)
