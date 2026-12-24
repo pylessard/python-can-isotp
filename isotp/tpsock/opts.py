@@ -66,6 +66,7 @@ class GeneralOpts:
         assert_is_socket(s)
         o = cls.read(s)
         assert o.optflag is not None
+        tx_stmin_already_forced = bool(o.optflag & flags.FORCE_TXSTMIN)
 
         if optflag is not None:
             if not isinstance(optflag, int) or optflag < 0 or optflag > 0xFFFFFFFF:
@@ -106,7 +107,7 @@ class GeneralOpts:
                 raise ValueError("tx_stmin must be a valid 32 unsigned integer")
             o.optflag |= flags.FORCE_TXSTMIN
             s.setsockopt(SOL_CAN_ISOTP, CAN_ISOTP_TX_STMIN, struct.pack("=L", tx_stmin))
-        else:
+        elif not tx_stmin_already_forced:
             # Does not make sense to let the user force STmin value without providing it
             o.optflag &= ~flags.FORCE_TXSTMIN
 
