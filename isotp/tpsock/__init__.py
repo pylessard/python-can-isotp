@@ -92,7 +92,7 @@ class socket:
         self.bound = False
         self.closed = False
         self._socket = socket_module.socket(socket_module.AF_CAN, socket_module.SOCK_DGRAM, socket_module.CAN_ISOTP)
-        if timeout is not None and timeout > 0:
+        if timeout is not None:
             self.settimeout(timeout)
 
     def settimeout(self, value: Optional[float]) -> None:

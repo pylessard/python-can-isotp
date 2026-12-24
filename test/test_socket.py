@@ -5,6 +5,25 @@ from . import tools
 import time
 import math
 import socket
+from unittest import mock
+
+
+@unittest.skipIf(not hasattr(socket, 'CAN_ISOTP'), 'Python has no support for ISO-TP sockets')
+class TestSocketTimeout(unittest.TestCase):
+    def get_timeout_set(self, **kwargs):
+        # No ISO-TP kernel support required
+        with mock.patch('socket.socket') as real_socket:
+            isotp.socket(**kwargs)
+        return [call.args[0] for call in real_socket.return_value.settimeout.call_args_list]
+
+    def test_timeout_is_applied(self):
+        self.assertEqual(self.get_timeout_set(timeout=0.5), [0.5])
+
+    def test_timeout_zero_is_non_blocking(self):
+        self.assertEqual(self.get_timeout_set(timeout=0), [0])
+
+    def test_no_timeout_keeps_default(self):
+        self.assertEqual(self.get_timeout_set(), [])
 
 
 @unittest.skipIf(tools.check_isotp_socket_possible() == False, 'Cannot test IsoTP socket. %s' % tools.isotp_socket_impossible_reason())
