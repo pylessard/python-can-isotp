@@ -5,6 +5,64 @@ from . import tools
 import time
 import math
 import socket
+from unittest import mock
+
+
+SOL_CAN_ISOTP = 106
+CAN_ISOTP_OPTS = 1
+
+
+class FakeIsoTpSocket(socket.socket):
+    """Stores the socket options, so that no ISO-TP kernel support is required"""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(socket.AF_INET, socket.SOCK_DGRAM)
+        self.options = {(SOL_CAN_ISOTP, CAN_ISOTP_OPTS): bytes(12)}
+
+    def getsockopt(self, level, optname, buflen=0):
+        return self.options[(level, optname)]
+
+    def setsockopt(self, level, optname, value):
+        self.options[(level, optname)] = value
+
+    def bind(self, address):
+        pass
+
+
+@unittest.skipIf(not hasattr(socket, 'CAN_ISOTP'), 'Python has no support for ISO-TP sockets')
+class TestSocketOptions(unittest.TestCase):
+
+    def make_socket(self):
+        with mock.patch('socket.socket', FakeIsoTpSocket):
+            s = isotp.socket()
+        self.addCleanup(s.close)
+        return s
+
+    def is_tx_stmin_forced(self, s):
+        return bool(s.get_opts().optflag & isotp.socket.flags.FORCE_TXSTMIN)
+
+    def test_tx_stmin_is_kept_by_set_opts(self):
+        s = self.make_socket()
+        s.set_opts(tx_stmin=1000000)
+        s.set_opts(txpad=0xAA)
+        self.assertTrue(self.is_tx_stmin_forced(s))
+
+    def test_tx_stmin_is_kept_by_bind_with_extended_address(self):
+        s = self.make_socket()
+        s.set_opts(tx_stmin=1000000)
+        s.bind('vcan0', isotp.Address(isotp.AddressingMode.Extended_11bits, txid=0x123, rxid=0x456, source_address=0x55, target_address=0xAA))
+        self.assertTrue(self.is_tx_stmin_forced(s))
+
+    def test_tx_stmin_can_be_disabled(self):
+        s = self.make_socket()
+        s.set_opts(tx_stmin=1000000)
+        s.set_opts(optflag=0)
+        self.assertFalse(self.is_tx_stmin_forced(s))
+
+    def test_tx_stmin_is_not_forced_without_value(self):
+        s = self.make_socket()
+        s.set_opts(optflag=isotp.socket.flags.FORCE_TXSTMIN)
+        self.assertFalse(self.is_tx_stmin_forced(s))
 
 
 @unittest.skipIf(tools.check_isotp_socket_possible() == False, 'Cannot test IsoTP socket. %s' % tools.isotp_socket_impossible_reason())
