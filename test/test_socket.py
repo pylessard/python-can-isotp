@@ -14,7 +14,7 @@ class TestSocketTimeout(unittest.TestCase):
         # No ISO-TP kernel support required
         with mock.patch('socket.socket') as real_socket:
             isotp.socket(**kwargs)
-        return [call.args[0] for call in real_socket.return_value.settimeout.call_args_list]
+        return [call[0][0] for call in real_socket.return_value.settimeout.call_args_list]
 
     def test_timeout_is_applied(self):
         self.assertEqual(self.get_timeout_set(timeout=0.5), [0.5])
