@@ -236,6 +236,7 @@ class RateLimiter:
 
     def set_bitrate(self, mean_bitrate: float) -> None:
         self.mean_bitrate = mean_bitrate
+        self.window_bit_max = mean_bitrate * self.window_size_sec
 
     def enable(self) -> None:
         if self.can_be_enabled():
