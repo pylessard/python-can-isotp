@@ -24,6 +24,7 @@ import threading
 import inspect
 import functools
 
+from collections import deque
 from collections.abc import Iterable
 
 
@@ -583,11 +584,14 @@ class TransportLayerLogic:
     txfn: TxFn
     tx_queue: "queue.Queue[SendRequest]"
     rx_queue: "queue.Queue[bytearray]"
+    _rx_receptions: "deque[Optional[int]]"
+    _rx_cond: threading.Condition
     tx_standby_msg: Optional[CanMessage]
     rx_state: RxState
     tx_state: TxState
     rx_block_counter: int
     last_seqnum: int
+    rx_reception_count: int
     rx_frame_length: int
     tx_frame_length: int
     last_flow_control_frame: Optional[PDU]
@@ -645,6 +649,8 @@ class TransportLayerLogic:
 
         self.tx_queue = queue.Queue()			# Layer Input queue for IsoTP frame
         self.rx_queue = queue.Queue()			# Layer Output queue for IsoTP frame
+        self._rx_receptions = deque()           # Reception id of each queued payload (None for single frames)
+        self._rx_cond = threading.Condition()   # Guards rx_queue/_rx_receptions and receive state transitions
         self.tx_standby_msg = None              # Pending message when throttling is active
         self.active_send_request = None         # The user request for sending. Contains a synchronizing event for blocking send
 
@@ -656,6 +662,7 @@ class TransportLayerLogic:
 
         self.rx_block_counter = 0               # Keeps track of how many block we've received. Used to determine when to send a flow control message
         self.last_seqnum = 0					# Consecutive frame Sequence number of previous message
+        self.rx_reception_count = 0             # Incremented each time a multi-frame reception starts. Used to tell receptions apart
         self.rx_frame_length = 0				# Length of IsoTP frame being received at the moment
         self.tx_frame_length = 0				# Length of the data that we are sending
         self.last_flow_control_frame = None		# When a FlowControl is received. Put here
@@ -759,6 +766,14 @@ class TransportLayerLogic:
         """
         Dequeue an IsoTP frame from the reception queue if available.
 
+        On a started :class:`TransportLayer`, when ``block`` is ``True`` and ``timeout``
+        expires while a multi-frame message is being received, the call keeps waiting
+        until that reception finishes (message queued or reception aborted) instead of
+        returning ``None`` in the middle of the IsoTP message. If a new First Frame
+        replaces that reception, the call returns ``None`` and the new reception is
+        left for the next read. Manual mode (no background processing thread) keeps
+        the finite timeout behavior.
+
         :param block: Tells if the read should be blocking or not
         :type block: bool
 
@@ -769,16 +784,71 @@ class TransportLayerLogic:
         :return: The next available IsoTP frame
         :rtype: bytearray or None
         """
-        try:
-            return self.rx_queue.get(block=block, timeout=timeout)
-        except queue.Empty:
+        if block and timeout is not None and timeout < 0:
+            raise ValueError("'timeout' must be a non-negative number")
+
+        with self._rx_cond:
+            if not self.rx_queue.empty():
+                # Payload and tag are removed together under the same lock used by
+                # enqueue, clearing and reception state transitions.
+                self._rx_receptions.popleft()
+                return self.rx_queue.get_nowait()
+
+            if not block:
+                return None
+
+            deadline: Optional[float] = None if timeout is None else time.monotonic() + timeout
+            while self.rx_queue.empty():
+                if deadline is None:
+                    self._rx_cond.wait()
+                    continue
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._rx_cond.wait(remaining)
+
+            if not self.rx_queue.empty():
+                self._rx_receptions.popleft()
+                return self.rx_queue.get_nowait()
+
+            # Timeout expired with no queued frame. Only a started threaded layer keeps
+            # processing receptions, so only there can we wait for an ongoing reception.
+            if not self._receives_in_background() or not self.is_rx_active():
+                return None
+
+            # Capture the active reception and wait for it to finish under the same lock
+            # that publishes reception starts, completions and cancellations.
+            reception_count = self.rx_reception_count
+            while self.rx_reception_count == reception_count and self.is_rx_active():
+                self._rx_cond.wait()
+
+            if self._rx_receptions and self._rx_receptions[0] == reception_count and not self.rx_queue.empty():
+                self._rx_receptions.popleft()
+                return self.rx_queue.get_nowait()
             return None
+
+    def _receives_in_background(self) -> bool:
+        """Tells if an internal thread runs the receive state machine (see TransportLayer)."""
+        return False
+
+    def _enqueue_rx_frame(self, data: bytearray, reception_id: Optional[int]) -> None:
+        """Queue a received payload together with the reception it belongs to.
+
+        ``reception_id`` is the multi-frame reception that completed, or ``None`` for a
+        single frame (which always belongs to its own message, not to a pending reception).
+        Payload and tag are published atomically and waiting readers are woken.
+        """
+        with self._rx_cond:
+            self.rx_queue.put(data)
+            self._rx_receptions.append(reception_id)
+            self._rx_cond.notify_all()
 
     def available(self) -> bool:
         """
         Returns ``True`` if an IsoTP frame is awaiting in the reception queue. ``False`` otherwise
         """
-        return not self.rx_queue.empty()
+        with self._rx_cond:
+            return not self.rx_queue.empty()
 
     def transmitting(self) -> bool:
         """
@@ -931,7 +1001,7 @@ class TransportLayerLogic:
             if pdu.type == PDU.Type.SINGLE_FRAME:
                 if pdu.data is not None:
                     frame_complete = True
-                    self.rx_queue.put(bytearray(pdu.data))
+                    self._enqueue_rx_frame(bytearray(pdu.data), None)
 
             elif pdu.type == PDU.Type.FIRST_FRAME:
                 started = self._start_reception_after_first_frame_if_valid(pdu)
@@ -943,8 +1013,10 @@ class TransportLayerLogic:
             if pdu.type == PDU.Type.SINGLE_FRAME:
                 if pdu.data is not None:
                     frame_complete = True
-                    self.rx_queue.put(bytearray(pdu.data))
-                    self.rx_state = self.RxState.IDLE
+                    with self._rx_cond:
+                        self._enqueue_rx_frame(bytearray(pdu.data), None)
+                        self.rx_state = self.RxState.IDLE
+                        self._rx_cond.notify_all()
                     self._trigger_error(isotp.errors.ReceptionInterruptedWithSingleFrameError(
                         'Reception of IsoTP frame interrupted with a new SingleFrame'))
 
@@ -968,7 +1040,7 @@ class TransportLayerLogic:
                     self._append_rx_data(pdu.data[:bytes_to_receive])  # Python handle overflow
                     if len(self.rx_buffer) >= self.rx_frame_length:
                         frame_complete = True
-                        self.rx_queue.put(copy(self.rx_buffer))			# Data complete
+                        self._enqueue_rx_frame(copy(self.rx_buffer), self.rx_reception_count)			# Data complete
                         self._stop_receiving() 							# Go back to IDLE. Reset all variables and timers.
                     else:
                         self.rx_block_counter += 1
@@ -1355,16 +1427,19 @@ class TransportLayerLogic:
         self._stop_receiving()
 
     def _stop_receiving(self) -> None:
-
-        self.actual_rxdl = None
-        self.rx_state = self.RxState.IDLE
-        self._empty_rx_buffer()
-        self._stop_sending_flow_control()
-        self.timer_rx_cf.stop()
+        with self._rx_cond:
+            self.actual_rxdl = None
+            self.rx_state = self.RxState.IDLE
+            self._empty_rx_buffer()
+            self._stop_sending_flow_control()
+            self.timer_rx_cf.stop()
+            self._rx_cond.notify_all()
 
     def clear_rx_queue(self) -> None:
-        while not self.rx_queue.empty():
-            self.rx_queue.get_nowait()
+        with self._rx_cond:
+            while not self.rx_queue.empty():
+                self.rx_queue.get_nowait()
+            self._rx_receptions.clear()
 
     def clear_tx_queue(self) -> None:
         while not self.tx_queue.empty():
@@ -1387,10 +1462,15 @@ class TransportLayerLogic:
             self._trigger_error(isotp.errors.FrameTooLongError(
                 "Received a First Frame with a length of %d bytes, but params.max_frame_size is set to %d bytes. Ignoring" % (pdu.length, self.params.max_frame_size)))
             self._request_tx_flowcontrol(PDU.FlowStatus.Overflow)
-            self.rx_state = self.RxState.IDLE
+            with self._rx_cond:
+                self.rx_state = self.RxState.IDLE
+                self._rx_cond.notify_all()
         else:
-            self.rx_state = self.RxState.WAIT_CF
-            self.rx_frame_length = pdu.length
+            with self._rx_cond:
+                self.rx_state = self.RxState.WAIT_CF
+                self.rx_frame_length = pdu.length
+                self.rx_reception_count += 1
+                self._rx_cond.notify_all()
             self._append_rx_data(pdu.data)
             self._request_tx_flowcontrol(PDU.FlowStatus.ContinueToSend)
             self._start_rx_cf_timer()
@@ -1537,6 +1617,11 @@ class TransportLayer(TransportLayerLogic):
             return self.rx_relay_queue.get(block=True, timeout=timeout)
         except queue.Empty:
             return None
+
+    def _receives_in_background(self) -> bool:
+        # A read issued from the processing thread itself (e.g. an error handler) cannot
+        # wait for that same thread to advance the reception, so it stays finite.
+        return self.started and threading.current_thread() is not self.main_thread
 
     def start(self) -> None:
         """Starts the IsoTP layer. Starts internal threads that handle the IsoTP communication."""
